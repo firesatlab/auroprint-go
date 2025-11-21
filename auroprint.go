@@ -107,9 +107,23 @@ func verifySignature(payload, signatureB64, publicKeyPEM string) error {
 		return errors.New("invalid public key PEM")
 	}
 
-	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		return fmt.Errorf("failed to parse public key: %w", err)
+	var pub interface{}
+	var err error
+
+	// Handle both certificate and raw public key formats
+	if block.Type == "CERTIFICATE" {
+		// Parse as certificate and extract public key (Android key attestation format)
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return fmt.Errorf("failed to parse certificate: %w", err)
+		}
+		pub = cert.PublicKey
+	} else {
+		// Parse as raw public key
+		pub, err = x509.ParsePKIXPublicKey(block.Bytes)
+		if err != nil {
+			return fmt.Errorf("failed to parse public key: %w", err)
+		}
 	}
 
 	hash := sha256.Sum256([]byte(payload))
@@ -164,7 +178,22 @@ func verifyAttestationChain(chain []string, publicKeyPEM string) error {
 		return errors.New("invalid provided public key PEM")
 	}
 
-	if string(certPubKeyBytes) != string(providedBlock.Bytes) {
+	// Extract public key bytes - handle both certificate and raw public key formats
+	var providedPubKeyBytes []byte
+	if providedBlock.Type == "CERTIFICATE" {
+		providedCert, err := x509.ParseCertificate(providedBlock.Bytes)
+		if err != nil {
+			return fmt.Errorf("failed to parse provided certificate: %w", err)
+		}
+		providedPubKeyBytes, err = x509.MarshalPKIXPublicKey(providedCert.PublicKey)
+		if err != nil {
+			return fmt.Errorf("failed to marshal provided public key: %w", err)
+		}
+	} else {
+		providedPubKeyBytes = providedBlock.Bytes
+	}
+
+	if string(certPubKeyBytes) != string(providedPubKeyBytes) {
 		return errors.New("certificate public key does not match provided public key")
 	}
 
