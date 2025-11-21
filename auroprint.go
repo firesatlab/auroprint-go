@@ -39,9 +39,9 @@ type Payload struct {
 
 // Result contains the verification outcome.
 type Result struct {
-	Valid    bool
-	Payload  *Payload
-	Error    error
+	Valid   bool
+	Payload *Payload
+	Error   error
 }
 
 // VerifyOptions configures the verification behavior.
