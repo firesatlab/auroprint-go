@@ -16,6 +16,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"time"
 
 	"google.golang.org/api/option"
 	"google.golang.org/api/playintegrity/v1"
@@ -56,6 +57,17 @@ type VerifyOptions struct {
 	// GoogleCredentialsJSON is the service account JSON for Play Integrity API.
 	// If empty, uses default credentials.
 	GoogleCredentialsJSON []byte
+
+	// PlayIntegrityExpectedNonce is the nonce expected in the Play Integrity token.
+	// If set, validates that the token's nonce matches this value to prevent replay attacks.
+	// Optional - if empty, nonce validation is skipped (backward compatible).
+	PlayIntegrityExpectedNonce string
+
+	// PlayIntegrityMaxAgeSeconds is the maximum age (in seconds) for a Play Integrity token.
+	// If > 0, validates that the token timestamp is within this time window.
+	// Optional - if 0, timestamp validation is skipped (backward compatible).
+	// Recommended value: 60 seconds.
+	PlayIntegrityMaxAgeSeconds int64
 }
 
 // Verify validates an auroprint request and returns the payload if valid.
@@ -83,7 +95,7 @@ func Verify(ctx context.Context, req Request, opts *VerifyOptions) Result {
 		if opts.PlayIntegrityPackageName == "" {
 			return Result{Valid: false, Error: errors.New("PlayIntegrityPackageName required when IntegrityToken is provided")}
 		}
-		if err := verifyPlayIntegrity(ctx, req.IntegrityToken, opts.PlayIntegrityPackageName, opts.GoogleCredentialsJSON); err != nil {
+		if err := verifyPlayIntegrity(ctx, req.IntegrityToken, opts.PlayIntegrityPackageName, opts.GoogleCredentialsJSON, opts); err != nil {
 			return Result{Valid: false, Error: fmt.Errorf("play integrity verification failed: %w", err)}
 		}
 	}
@@ -225,7 +237,8 @@ func verifyAttestationChain(chain []string, publicKeyPEM string) error {
 	return nil
 }
 
-// verifyCertificateChain verifies each certificate is signed by the next.
+// verifyCertificateChain verifies each certificate is signed by the next
+// and that the root is a trusted Google Hardware Attestation root certificate.
 func verifyCertificateChain(chain []string) error {
 	var certs []*x509.Certificate
 
@@ -250,17 +263,44 @@ func verifyCertificateChain(chain []string) error {
 		}
 	}
 
+	// Verify the root certificate is a trusted Google root
+	rootCert := certs[len(certs)-1]
+
+	googleRoots, err := loadGoogleRootCerts()
+	if err != nil {
+		return fmt.Errorf("failed to load Google root certificates: %w", err)
+	}
+
+	// Check if the root matches any trusted Google root
+	var rootTrusted bool
+	for _, trustedRoot := range googleRoots {
+		if rootCert.Equal(trustedRoot) {
+			rootTrusted = true
+			break
+		}
+
+		// Also check if the root is signed by a Google root (intermediate CA case)
+		if err := rootCert.CheckSignatureFrom(trustedRoot); err == nil {
+			rootTrusted = true
+			break
+		}
+	}
+
+	if !rootTrusted {
+		return errors.New("attestation chain root is not signed by a trusted Google root certificate")
+	}
+
 	return nil
 }
 
 // verifyPlayIntegrity checks device and app integrity with Google Play Integrity API.
-func verifyPlayIntegrity(ctx context.Context, token, packageName string, credentialsJSON []byte) error {
-	var opts []option.ClientOption
+func verifyPlayIntegrity(ctx context.Context, token, packageName string, credentialsJSON []byte, opts *VerifyOptions) error {
+	var clientOpts []option.ClientOption
 	if len(credentialsJSON) > 0 {
-		opts = append(opts, option.WithCredentialsJSON(credentialsJSON))
+		clientOpts = append(clientOpts, option.WithCredentialsJSON(credentialsJSON))
 	}
 
-	service, err := playintegrity.NewService(ctx, opts...)
+	service, err := playintegrity.NewService(ctx, clientOpts...)
 	if err != nil {
 		return fmt.Errorf("failed to create integrity service: %w", err)
 	}
@@ -298,6 +338,39 @@ func verifyPlayIntegrity(ctx context.Context, token, packageName string, credent
 	}
 	if verdict.AppIntegrity.AppRecognitionVerdict != "PLAY_RECOGNIZED" {
 		return errors.New("app not recognized - possibly modified or sideloaded")
+	}
+
+	// Optional: Verify nonce to prevent replay attacks
+	if opts.PlayIntegrityExpectedNonce != "" {
+		if verdict.RequestDetails == nil {
+			return errors.New("play integrity token missing request details")
+		}
+		if verdict.RequestDetails.Nonce != opts.PlayIntegrityExpectedNonce {
+			return errors.New("play integrity nonce mismatch - possible replay attack")
+		}
+	}
+
+	// Optional: Verify timestamp freshness to prevent old token replay
+	if opts.PlayIntegrityMaxAgeSeconds > 0 {
+		if verdict.RequestDetails == nil {
+			return errors.New("play integrity token missing request details")
+		}
+		if verdict.RequestDetails.TimestampMillis == 0 {
+			return errors.New("play integrity token missing timestamp")
+		}
+
+		tokenTimeSeconds := verdict.RequestDetails.TimestampMillis / 1000
+		currentTimeSeconds := time.Now().Unix()
+		tokenAge := currentTimeSeconds - tokenTimeSeconds
+
+		if tokenAge > opts.PlayIntegrityMaxAgeSeconds {
+			return fmt.Errorf("play integrity token too old (%d seconds, max allowed: %d)", tokenAge, opts.PlayIntegrityMaxAgeSeconds)
+		}
+
+		// Also check for future timestamps (clock skew protection)
+		if tokenAge < -30 {
+			return fmt.Errorf("play integrity token timestamp is in the future (%d seconds ahead)", -tokenAge)
+		}
 	}
 
 	return nil
