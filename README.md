@@ -36,10 +36,18 @@ func main() {
     // Verify the request
     result := auroprint.Verify(ctx, req, &auroprint.VerifyOptions{
         PlayIntegrityPackageName: "com.yourapp.package",
+        // iOS sends no attestation chain. Set this to accept iOS requests,
+        // then check result.Attested to tell the two apart.
+        AllowUnattested: true,
     })
 
     if !result.Valid {
         log.Fatal("Verification failed:", result.Error)
+    }
+
+    if !result.Attested {
+        // No hardware proof for this key (iOS, or a client that sent no chain).
+        // Apply whatever lower-trust policy fits your application.
     }
 
     // Use the verified payload
@@ -47,9 +55,12 @@ func main() {
     nonce := result.Payload.Nonce
     timestamp := result.Payload.Timestamp
 
-    // Application-specific anti-replay checks
-    if time.Now().Unix()-timestamp > 30 {
-        log.Fatal("Request expired")
+    // Application-specific anti-replay checks. Reject timestamps from the
+    // future as well: a future-dated request would otherwise stay valid long
+    // after its nonce has been forgotten.
+    age := time.Now().Unix() - timestamp
+    if age > 30 || age < -30 {
+        log.Fatal("Request expired or clock out of range")
     }
 
     // Check nonce against your store (Redis, database, etc.)
@@ -62,18 +73,33 @@ func main() {
 ## What It Verifies
 
 1. **Signature** - Proves the payload was signed by the private key holder
-2. **Attestation Chain** (Android) - Proves the key is hardware-backed (TEE) and signed by Google
-3. **Play Integrity** (optional) - Proves real device, unmodified app from Play Store
+2. **Attestation Chain** (Android) - Proves the key is hardware-backed and signed by Google
+   - The attested key must be the key that signed the payload
+   - Every certificate must be signed by the next, ending in a Google hardware attestation root
+   - The attestation and the key must both be at TEE or StrongBox security level
+   - A request with no chain is rejected unless `AllowUnattested` is set
+3. **Play Integrity** (when a token is sent, or required with `RequirePlayIntegrity`) - Proves real device, unmodified app from Play Store
+   - The token was requested by your app's package
    - Device integrity (not rooted/emulator)
    - App integrity (Play Store recognized)
    - Optional: Nonce validation (prevents replay attacks)
    - Optional: Timestamp validation (ensures token freshness)
 
+## What It Does Not Verify
+
+- **iOS hardware backing.** iOS requests carry no attestation, so the library can only confirm the signature. `Result.Attested` is `false` for them.
+- **Certificate revocation.** Chains are not checked against Google's attestation revocation list.
+- **Attestation challenge and app identity.** The challenge and the attested application ID inside the certificate are not read.
+- **Payload replay.** See below.
+
 ## What It Returns
 
-- `DeviceID` - Unique device identifier
-- `Nonce` - Random value for anti-replay protection
-- `Timestamp` - When the fingerprint was generated
+- `Valid`, `Error` - Whether the request passed, and why not
+- `Payload.DeviceID` - Unique device identifier
+- `Payload.Nonce` - Random value for anti-replay protection
+- `Payload.Timestamp` - When the fingerprint was generated
+- `Attested` - `true` when an attestation chain was verified
+- `IntegrityVerified` - `true` when a Play Integrity token was verified
 
 ## What You Must Implement
 
@@ -81,7 +107,7 @@ func main() {
 
 You must implement these checks on the auroprint payload:
 
-1. Check the timestamp is within acceptable window (e.g., 30 seconds)
+1. Check the timestamp is within acceptable window in both directions (e.g., 30 seconds old at most, and not from the future)
 2. Store and check nonces to prevent replay attacks
 3. Implement rate limiting per device ID
 
@@ -97,8 +123,16 @@ The library now supports optional Play Integrity anti-replay protection:
 
 ```go
 opts := &auroprint.VerifyOptions{
-    // Skip attestation chain verification
+    // Accept requests with no attestation chain (needed for iOS).
+    // A chain that is present is still verified.
+    AllowUnattested: false,
+
+    // Turn attestation checking off entirely, even when a chain is present.
+    // Development only.
     SkipAttestationVerification: false,
+
+    // Reject requests that carry no Play Integrity token
+    RequirePlayIntegrity: false,
 
     // Required if using Play Integrity
     PlayIntegrityPackageName: "com.yourapp.package",

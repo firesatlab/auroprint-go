@@ -43,12 +43,32 @@ type Result struct {
 	Valid   bool
 	Payload *Payload
 	Error   error
+
+	// Attested is true when an attestation chain was present and verified:
+	// the signing key is proven to live in secure hardware. It is false for
+	// requests accepted through AllowUnattested or SkipAttestationVerification.
+	Attested bool
+
+	// IntegrityVerified is true when a Play Integrity token was present and
+	// its verdict passed.
+	IntegrityVerified bool
 }
 
 // VerifyOptions configures the verification behavior.
 type VerifyOptions struct {
-	// SkipAttestationVerification skips attestation chain verification.
+	// AllowUnattested accepts requests that carry no attestation chain.
+	// iOS clients never send one, so set this to accept iOS requests.
+	// A chain that is present is still verified. Without attestation there
+	// is no proof the key is hardware-backed; check Result.Attested.
+	AllowUnattested bool
+
+	// SkipAttestationVerification turns attestation checking off entirely,
+	// even when a chain is present. Intended for development only.
 	SkipAttestationVerification bool
+
+	// RequirePlayIntegrity rejects requests that carry no Play Integrity
+	// token. Without it, a token is verified only when one is sent.
+	RequirePlayIntegrity bool
 
 	// PlayIntegrityPackageName is required if IntegrityToken is provided.
 	// This is your Android app's package name.
@@ -71,8 +91,10 @@ type VerifyOptions struct {
 }
 
 // Verify validates an auroprint request and returns the payload if valid.
-// It verifies the cryptographic signature and optionally the attestation chain
-// and Play Integrity token. Anti-replay checks are NOT performed.
+// It verifies the cryptographic signature, the attestation chain and, when a
+// token is sent or required, the Play Integrity verdict. A request without an
+// attestation chain is rejected unless AllowUnattested is set. Anti-replay
+// checks on the payload are NOT performed.
 func Verify(ctx context.Context, req Request, opts *VerifyOptions) Result {
 	if opts == nil {
 		opts = &VerifyOptions{}
@@ -83,21 +105,37 @@ func Verify(ctx context.Context, req Request, opts *VerifyOptions) Result {
 		return Result{Valid: false, Error: fmt.Errorf("signature verification failed: %w", err)}
 	}
 
-	// 2. Verify attestation chain (if provided and not skipped)
-	if len(req.AttestationChain) > 0 && !opts.SkipAttestationVerification {
-		if err := verifyAttestationChain(req.AttestationChain, req.PublicKey); err != nil {
-			return Result{Valid: false, Error: fmt.Errorf("attestation verification failed: %w", err)}
+	// 2. Verify attestation chain. A missing chain is an error unless the
+	// caller opted in to unattested requests: otherwise an attacker could
+	// simply leave the chain out.
+	attested := false
+	if !opts.SkipAttestationVerification {
+		if len(req.AttestationChain) == 0 {
+			if !opts.AllowUnattested {
+				return Result{Valid: false, Error: errors.New("attestation chain missing (set AllowUnattested to accept unattested requests such as iOS)")}
+			}
+		} else {
+			if err := verifyAttestationChain(req.AttestationChain, req.PublicKey); err != nil {
+				return Result{Valid: false, Error: fmt.Errorf("attestation verification failed: %w", err)}
+			}
+			attested = true
 		}
 	}
 
-	// 3. Verify Play Integrity token (if provided)
-	if req.IntegrityToken != "" {
+	// 3. Verify Play Integrity token
+	integrityVerified := false
+	if req.IntegrityToken == "" {
+		if opts.RequirePlayIntegrity {
+			return Result{Valid: false, Error: errors.New("play integrity token missing")}
+		}
+	} else {
 		if opts.PlayIntegrityPackageName == "" {
 			return Result{Valid: false, Error: errors.New("PlayIntegrityPackageName required when IntegrityToken is provided")}
 		}
 		if err := verifyPlayIntegrity(ctx, req.IntegrityToken, opts.PlayIntegrityPackageName, opts.GoogleCredentialsJSON, opts); err != nil {
 			return Result{Valid: false, Error: fmt.Errorf("play integrity verification failed: %w", err)}
 		}
+		integrityVerified = true
 	}
 
 	// 4. Parse payload
@@ -107,8 +145,10 @@ func Verify(ctx context.Context, req Request, opts *VerifyOptions) Result {
 	}
 
 	return Result{
-		Valid:   true,
-		Payload: &payload,
+		Valid:             true,
+		Payload:           &payload,
+		Attested:          attested,
+		IntegrityVerified: integrityVerified,
 	}
 }
 
@@ -213,29 +253,88 @@ func verifyAttestationChain(chain []string, publicKeyPEM string) error {
 	// OID: 1.3.6.1.4.1.11129.2.1.17
 	keyDescOID := asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 11129, 2, 1, 17}
 
-	var found bool
+	var keyDesc []byte
 	for _, ext := range cert.Extensions {
 		if ext.Id.Equal(keyDescOID) {
-			found = true
-			// The extension contains ASN.1 encoded KeyDescription
-			// which includes security level and key properties
+			keyDesc = ext.Value
 			break
 		}
 	}
 
-	if !found {
+	if keyDesc == nil {
 		return errors.New("attestation extension not found - key may not be hardware-backed")
 	}
 
-	// Verify certificate chain
-	if len(chain) > 1 {
-		if err := verifyCertificateChain(chain); err != nil {
-			return fmt.Errorf("certificate chain verification failed: %w", err)
-		}
+	// Verify the chain up to a Google root. This runs for every chain length:
+	// a lone self-signed certificate must not pass.
+	if err := verifyCertificateChain(chain); err != nil {
+		return fmt.Errorf("certificate chain verification failed: %w", err)
+	}
+
+	// The chain is genuine, so the extension can be trusted. Require that
+	// both the attestation and the key itself come from secure hardware.
+	attestationLevel, keyLevel, err := parseKeyDescription(keyDesc)
+	if err != nil {
+		return fmt.Errorf("invalid attestation extension: %w", err)
+	}
+	if attestationLevel == securityLevelSoftware || keyLevel == securityLevelSoftware {
+		return errors.New("key is not hardware-backed (software security level)")
 	}
 
 	return nil
 }
+
+// Security levels from the Android Key Attestation KeyDescription.
+const (
+	securityLevelSoftware           asn1.Enumerated = 0
+	securityLevelTrustedEnvironment asn1.Enumerated = 1
+	securityLevelStrongBox          asn1.Enumerated = 2
+)
+
+// parseKeyDescription reads the leading fields of the KeyDescription sequence:
+//
+//	attestationVersion        INTEGER
+//	attestationSecurityLevel  ENUMERATED
+//	keyMintVersion            INTEGER
+//	keyMintSecurityLevel      ENUMERATED
+//
+// Later fields (challenge, unique ID, authorization lists) are not read.
+func parseKeyDescription(der []byte) (attestationLevel, keyLevel asn1.Enumerated, err error) {
+	var seq asn1.RawValue
+	rest, err := asn1.Unmarshal(der, &seq)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(rest) != 0 || seq.Class != asn1.ClassUniversal || seq.Tag != asn1.TagSequence || !seq.IsCompound {
+		return 0, 0, errors.New("key description is not a single ASN.1 sequence")
+	}
+
+	body := seq.Bytes
+	var attestationVersion, keyMintVersion int
+	if body, err = asn1.Unmarshal(body, &attestationVersion); err != nil {
+		return 0, 0, fmt.Errorf("attestation version: %w", err)
+	}
+	if body, err = asn1.Unmarshal(body, &attestationLevel); err != nil {
+		return 0, 0, fmt.Errorf("attestation security level: %w", err)
+	}
+	if body, err = asn1.Unmarshal(body, &keyMintVersion); err != nil {
+		return 0, 0, fmt.Errorf("key version: %w", err)
+	}
+	if _, err = asn1.Unmarshal(body, &keyLevel); err != nil {
+		return 0, 0, fmt.Errorf("key security level: %w", err)
+	}
+
+	for _, level := range []asn1.Enumerated{attestationLevel, keyLevel} {
+		if level < securityLevelSoftware || level > securityLevelStrongBox {
+			return 0, 0, fmt.Errorf("unknown security level %d", level)
+		}
+	}
+	return attestationLevel, keyLevel, nil
+}
+
+// trustedRoots returns the roots an attestation chain must end in.
+// It is a variable so tests can substitute their own root.
+var trustedRoots = loadGoogleRootCerts
 
 // verifyCertificateChain verifies each certificate is signed by the next
 // and that the root is a trusted Google Hardware Attestation root certificate.
@@ -266,7 +365,7 @@ func verifyCertificateChain(chain []string) error {
 	// Verify the root certificate is a trusted Google root
 	rootCert := certs[len(certs)-1]
 
-	googleRoots, err := loadGoogleRootCerts()
+	googleRoots, err := trustedRoots()
 	if err != nil {
 		return fmt.Errorf("failed to load Google root certificates: %w", err)
 	}
@@ -313,7 +412,23 @@ func verifyPlayIntegrity(ctx context.Context, token, packageName string, credent
 		return fmt.Errorf("failed to decode integrity token: %w", err)
 	}
 
-	verdict := response.TokenPayloadExternal
+	return checkIntegrityVerdict(response.TokenPayloadExternal, packageName, opts, time.Now())
+}
+
+// checkIntegrityVerdict applies the integrity policy to a decoded token.
+func checkIntegrityVerdict(verdict *playintegrity.TokenPayloadExternal, packageName string, opts *VerifyOptions, now time.Time) error {
+	if verdict == nil {
+		return errors.New("empty integrity verdict")
+	}
+
+	// The token must have been requested by this app. A Cloud project linked
+	// to several apps can decode tokens from any of them.
+	if verdict.RequestDetails == nil {
+		return errors.New("play integrity token missing request details")
+	}
+	if verdict.RequestDetails.RequestPackageName != packageName {
+		return errors.New("play integrity token was requested by a different app")
+	}
 
 	// Check device integrity
 	if verdict.DeviceIntegrity == nil || len(verdict.DeviceIntegrity.DeviceRecognitionVerdict) == 0 {
@@ -342,9 +457,6 @@ func verifyPlayIntegrity(ctx context.Context, token, packageName string, credent
 
 	// Optional: Verify nonce to prevent replay attacks
 	if opts.PlayIntegrityExpectedNonce != "" {
-		if verdict.RequestDetails == nil {
-			return errors.New("play integrity token missing request details")
-		}
 		if verdict.RequestDetails.Nonce != opts.PlayIntegrityExpectedNonce {
 			return errors.New("play integrity nonce mismatch - possible replay attack")
 		}
@@ -352,15 +464,12 @@ func verifyPlayIntegrity(ctx context.Context, token, packageName string, credent
 
 	// Optional: Verify timestamp freshness to prevent old token replay
 	if opts.PlayIntegrityMaxAgeSeconds > 0 {
-		if verdict.RequestDetails == nil {
-			return errors.New("play integrity token missing request details")
-		}
 		if verdict.RequestDetails.TimestampMillis == 0 {
 			return errors.New("play integrity token missing timestamp")
 		}
 
 		tokenTimeSeconds := verdict.RequestDetails.TimestampMillis / 1000
-		currentTimeSeconds := time.Now().Unix()
+		currentTimeSeconds := now.Unix()
 		tokenAge := currentTimeSeconds - tokenTimeSeconds
 
 		if tokenAge > opts.PlayIntegrityMaxAgeSeconds {
