@@ -8,191 +8,156 @@ Go library for server-side verification of [auroprint](https://github.com/firesa
 go get github.com/firesatlab/auroprint-go
 ```
 
+Version 0.3.0 needs version 0.2.0 or later of the Flutter plugin.
+
 ## Usage
 
+A device registers once. After that, every request is checked against the key it
+registered.
+
+### 1. Configure your apps
+
 ```go
-package main
-
-import (
-    "context"
-    "log"
-    "time"
-
-    "github.com/firesatlab/auroprint-go"
-)
-
-func main() {
-    ctx := context.Background()
-
-    // Request from Flutter client
-    req := auroprint.Request{
-        Payload:          `{"did":"device123","ts":1700000000,"nonce":"abc123"}`,
-        Signature:        "base64signature...",
-        PublicKey:        "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----",
-        AttestationChain: []string{"-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"},
-        IntegrityToken:   "optional-play-integrity-token",
-    }
-
-    // Verify the request
-    result := auroprint.Verify(ctx, req, &auroprint.VerifyOptions{
-        PlayIntegrityPackageName: "com.yourapp.package",
-        // iOS sends no attestation chain. Set this to accept iOS requests,
-        // then check result.Attested to tell the two apart.
-        AllowUnattested: true,
-    })
-
-    if !result.Valid {
-        log.Fatal("Verification failed:", result.Error)
-    }
-
-    if !result.Attested {
-        // No hardware proof for this key (iOS, or a client that sent no chain).
-        // Apply whatever lower-trust policy fits your application.
-    }
-
-    // Use the verified payload
-    deviceID := result.Payload.DeviceID
-    nonce := result.Payload.Nonce
-    timestamp := result.Payload.Timestamp
-
-    // Application-specific anti-replay checks. Reject timestamps from the
-    // future as well: a future-dated request would otherwise stay valid long
-    // after its nonce has been forgotten.
-    age := time.Now().Unix() - timestamp
-    if age > 30 || age < -30 {
-        log.Fatal("Request expired or clock out of range")
-    }
-
-    // Check nonce against your store (Redis, database, etc.)
-    // ...
-
-    log.Printf("Verified device: %s, nonce: %s", deviceID, nonce)
+var opts = &auroprint.VerifyOptions{
+    AndroidApps: []auroprint.AndroidApp{{
+        PackageName: "com.example.app",
+        // The app signing key certificate from Play Console, not the upload key.
+        SigningCertSHA256: []string{"AA:BB:CC:..."},
+    }},
+    AppleApps: []auroprint.AppleApp{{
+        TeamID:   "ABCDE12345",
+        BundleID: "com.example.app",
+    }},
 }
 ```
 
-## What It Verifies
+### 2. Register a device
 
-1. **Signature** - Proves the payload was signed by the private key holder
-2. **Attestation Chain** (Android) - Proves the key is hardware-backed and signed by Google
-   - The attested key must be the key that signed the payload
-   - Every certificate must be signed by the next, ending in a Google hardware attestation root
-   - The attestation and the key must both be at TEE or StrongBox security level
-   - A request with no chain is rejected unless `AllowUnattested` is set
-3. **Play Integrity** (when a token is sent, or required with `RequirePlayIntegrity`) - Proves real device, unmodified app from Play Store
-   - The token was requested by your app's package
-   - Device integrity (not rooted/emulator)
-   - App integrity (Play Store recognized)
-   - Optional: Nonce validation (prevents replay attacks)
-   - Optional: Timestamp validation (ensures token freshness)
+Give the client a one-time challenge:
 
-## What It Does Not Verify
+```go
+challenge, err := auroprint.NewChallenge()
+// Store it with a short expiry, then send it to the client.
+```
 
-- **iOS hardware backing.** iOS requests carry no attestation, so the library can only confirm the signature. `Result.Attested` is `false` for them.
-- **Certificate revocation.** Chains are not checked against Google's attestation revocation list.
-- **Attestation challenge and app identity.** The challenge and the attested application ID inside the certificate are not read.
-- **Payload replay.** See below.
+Verify what the client sends back. Take the challenge from your own storage, and
+delete it before verifying so that it cannot be used twice:
 
-## What It Returns
+```go
+var req auroprint.Request
+if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+    // ...
+}
 
-- `Valid`, `Error` - Whether the request passed, and why not
-- `Payload.DeviceID` - Unique device identifier
-- `Payload.Nonce` - Random value for anti-replay protection
-- `Payload.Timestamp` - When the fingerprint was generated
-- `Attested` - `true` when an attestation chain was verified
-- `IntegrityVerified` - `true` when a Play Integrity token was verified
+result := auroprint.VerifyRegistration(ctx, req, challenge, opts)
+if !result.Valid {
+    // See "Errors" below.
+}
+saveDevice(result.Device) // by result.Device.ID; replaces an earlier key
+```
 
-## What You Must Implement
+A known device ID registering again is normal: reinstalling an Android app creates
+a new key.
 
-### For Auroprint Payload Anti-Replay
+### 3. Verify requests
 
-You must implement these checks on the auroprint payload:
+```go
+lookup := func(ctx context.Context, deviceID string) (*auroprint.Device, error) {
+    return loadDevice(ctx, deviceID) // nil if there is none
+}
 
-1. Check the timestamp is within acceptable window in both directions (e.g., 30 seconds old at most, and not from the future)
-2. Store and check nonces to prevent replay attacks
-3. Implement rate limiting per device ID
+result := auroprint.VerifyRegistered(ctx, req, lookup, opts)
+if errors.Is(result.Error, auroprint.ErrNotRegistered) {
+    // Ask the client to register again.
+}
+if !result.Valid {
+    // Reject.
+}
 
-### For Play Integrity Anti-Replay (Optional but Recommended)
+// Anti-replay: check the time in both directions, then the nonce.
+age := time.Now().Unix() - result.Payload.Timestamp
+if age > 30 || age < -30 {
+    // Reject.
+}
+// Reject result.Payload.Nonce if you have seen it before.
+```
 
-The library now supports optional Play Integrity anti-replay protection:
+### Without registration
 
-- **Nonce validation**: Set `PlayIntegrityExpectedNonce` to verify the token was generated for your specific request
-- **Timestamp validation**: Set `PlayIntegrityMaxAgeSeconds` to ensure token freshness (recommended: 60 seconds)
-- **Duplicate prevention**: Optionally track used tokens in your application (Redis, database, etc.)
+`Verify` checks a single Android request on its own, using the attestation chain
+that every request carries. It needs no storage, but it proves less:
+
+- It cannot attest iOS devices.
+- It cannot tell whether the key is fresh, because no server challenge is involved.
+- It does not enforce certificate expiry. On newer devices the certificates expire
+  within weeks, while the key and its chain stay in use.
+- It does not tie a device ID to one key.
+
+## What is verified
+
+**Android registration**
+
+- The certificate chain ends in a Google hardware attestation root
+- No certificate is on Google's revocation list
+- Remotely provisioned certificates are within their validity period
+- The key was generated in a TEE or StrongBox, for your challenge
+- The bootloader is locked and the system is unmodified
+- The key was created by one of your `AndroidApps`: package name and signing certificate
+
+**iOS registration**
+
+- The App Attest certificate chain ends in Apple's root
+- The attestation was made by one of your `AppleApps`, in the production environment
+- It covers this exact payload: device ID, signing key and challenge
+
+**Every request**
+
+- The signature matches the registered key
+- A Play Integrity token, if sent or required, was requested by your app for this
+  exact payload, and its device and app verdicts pass
+
+## What is not verified
+
+- **Replay.** Check timestamps and nonces as shown above, and accept each challenge once.
+- **Revocation after registration.** The list is consulted when a device registers.
+- **App Attest risk metrics.** The receipt is not used.
+- **Post-quantum (ML-DSA) attestation keys.** The plugin does not create them.
+
+## Errors
+
+A failed verification is not always the client's fault. Check these with
+`errors.Is` before you hold a failure against a user:
+
+| Error | Meaning |
+|---|---|
+| `ErrConfig` | `VerifyOptions` is incomplete. |
+| `ErrRevocationUnavailable` | Google's revocation list could not be loaded. The client can try again. |
+| `ErrNotRegistered` | The device is unknown or has a new key. The client has to register again. |
+
+Play Integrity errors can also come from Google's service being unavailable.
+
+## Revocation list
+
+Google's list is downloaded on first use and cached for as long as Google allows,
+at most one day. If Google cannot be reached, the last list stays in use for up to
+seven days. The server needs access to `https://android.googleapis.com`. To use
+another source, set `VerifyOptions.Revocation`.
 
 ## Options
 
-```go
-opts := &auroprint.VerifyOptions{
-    // Accept requests with no attestation chain (needed for iOS).
-    // A chain that is present is still verified.
-    AllowUnattested: false,
-
-    // Turn attestation checking off entirely, even when a chain is present.
-    // Development only.
-    SkipAttestationVerification: false,
-
-    // Reject requests that carry no Play Integrity token
-    RequirePlayIntegrity: false,
-
-    // Required if using Play Integrity
-    PlayIntegrityPackageName: "com.yourapp.package",
-
-    // Service account credentials for Play Integrity API
-    // If empty, uses default credentials
-    GoogleCredentialsJSON: []byte(`{...}`),
-
-    // Optional: Expected nonce for Play Integrity token
-    // If set, validates token nonce matches (prevents replay attacks)
-    PlayIntegrityExpectedNonce: "server-generated-nonce-123",
-
-    // Optional: Maximum age in seconds for Play Integrity token
-    // If > 0, validates token timestamp is within this window
-    // Recommended: 60 seconds
-    PlayIntegrityMaxAgeSeconds: 60,
-}
-```
-
-## Play Integrity Anti-Replay Example
-
-For maximum security with Play Integrity, use nonce and timestamp validation:
-
-```go
-import (
-    "context"
-    "crypto/rand"
-    "encoding/base64"
-)
-
-// 1. Generate a unique nonce for this request
-func generateNonce() string {
-    b := make([]byte, 32)
-    rand.Read(b)
-    return base64.URLEncoding.EncodeToString(b)
-}
-
-func handleRequest(ctx context.Context, req auroprint.Request) {
-    // 2. Generate nonce (you should have sent this to client earlier)
-    expectedNonce := generateNonce()
-    // In practice, send this to client first, client includes it in Play Integrity request
-
-    // 3. Verify with anti-replay protection
-    result := auroprint.Verify(ctx, req, &auroprint.VerifyOptions{
-        PlayIntegrityPackageName:   "com.yourapp.package",
-        PlayIntegrityExpectedNonce: expectedNonce,
-        PlayIntegrityMaxAgeSeconds: 60, // Token must be < 60 seconds old
-    })
-
-    if !result.Valid {
-        log.Printf("Verification failed: %v", result.Error)
-        return
-    }
-
-    // 4. Optional: Track used tokens to prevent duplicate use
-    // trackUsedToken(req.IntegrityToken)
-
-    log.Printf("Verified device: %s", result.Payload.DeviceID)
-}
-```
+| Option | Effect |
+|---|---|
+| `AndroidApps` | Apps allowed to create Android keys. Required for Android. |
+| `AppleApps` | Apps allowed to register from iOS. Required for iOS. |
+| `RequirePlayIntegrity` | Reject requests without a Play Integrity token. Devices proven to be iOS are exempt. |
+| `PlayIntegrityPackageName` | Your package name. Required if tokens are sent. |
+| `GoogleCredentialsJSON` | Service account for the Play Integrity API. Default credentials if empty. |
+| `PlayIntegrityMaxAgeSeconds` | Extra age limit for tokens. |
+| `Revocation` | Your own revocation source. |
+| `AllowUnverifiedBoot` | Accept unlocked or custom Android systems. Check `Result.BootVerified`. |
+| `AllowUnattested` | Accept requests without attestation. Anyone can create those without a phone; check `Result.Attested`. |
+| `AllowAppAttestDevelopment` | Accept App Attest's development environment. Development only. |
+| `SkipAttestationVerification` | Turn attestation checks off. Development only. |
 
 ## License
 

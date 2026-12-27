@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"math/big"
 	"strings"
@@ -21,37 +22,121 @@ import (
 	"google.golang.org/api/playintegrity/v1"
 )
 
-const testPayload = `{"did":"device123","ts":1700000000,"nonce":"abc123"}`
+const testPayload = `{"typ":"request","did":"device123","ts":1700000000,"nonce":"abc123"}`
 
-var keyDescriptionOID = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 11129, 2, 1, 17}
+const testPackage = "com.example.app"
 
-// keyDescription mirrors the Android KeyDescription sequence closely enough
-// to produce a realistic extension value.
-type keyDescription struct {
-	AttestationVersion       int
-	AttestationSecurityLevel asn1.Enumerated
-	KeyMintVersion           int
-	KeyMintSecurityLevel     asn1.Enumerated
-	AttestationChallenge     []byte
-	UniqueID                 []byte
-	SoftwareEnforced         struct{}
-	HardwareEnforced         struct{}
+var testCertDigest = sha256.Sum256([]byte("app signing certificate"))
+
+// noneRevoked keeps tests off the network.
+type noneRevoked struct{}
+
+func (noneRevoked) IsRevoked(context.Context, string) (bool, error) { return false, nil }
+
+// testOptions accepts keys created by the test app.
+func testOptions() *VerifyOptions {
+	return &VerifyOptions{
+		AndroidApps: []AndroidApp{{PackageName: testPackage, SigningCertSHA256: []string{hex.EncodeToString(testCertDigest[:])}}},
+		AppleApps:   []AppleApp{{TeamID: "TEAM123456", BundleID: testPackage}},
+		Revocation:  noneRevoked{},
+	}
+}
+
+// attestation describes the KeyDescription a device puts in its certificate.
+// Tests start from goodAttestation and change one thing.
+type attestation struct {
+	attestationLevel asn1.Enumerated
+	keyLevel         asn1.Enumerated
+	challenge        []byte
+	origin           int
+	noRootOfTrust    bool
+	softRootOfTrust  bool // report the root of trust as software-enforced
+	locked           bool
+	bootState        asn1.Enumerated
+	noApp            bool
+	packages         []string
+	certDigest       []byte
+}
+
+func goodAttestation() attestation {
+	return attestation{
+		attestationLevel: securityLevelTrustedEnvironment,
+		keyLevel:         securityLevelTrustedEnvironment,
+		challenge:        []byte("challenge"),
+		locked:           true,
+		bootState:        bootStateVerified,
+		packages:         []string{testPackage},
+		certDigest:       testCertDigest[:],
+	}
+}
+
+func marshal(t *testing.T, v any) []byte {
+	t.Helper()
+	der, err := asn1.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der
+}
+
+// tagged wraps DER in an explicit context-specific tag.
+func tagged(t *testing.T, tag int, der []byte) asn1.RawValue {
+	t.Helper()
+	return asn1.RawValue{FullBytes: marshal(t, asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: tag, IsCompound: true, Bytes: der})}
+}
+
+func (a attestation) extension(t *testing.T) pkix.Extension {
+	t.Helper()
+	type packageInfo struct {
+		Name    []byte
+		Version int
+	}
+	var infos []packageInfo
+	for _, p := range a.packages {
+		infos = append(infos, packageInfo{[]byte(p), 1})
+	}
+	appID := marshal(t, struct {
+		Packages []packageInfo `asn1:"set"`
+		Digests  [][]byte      `asn1:"set"`
+	}{infos, [][]byte{a.certDigest}})
+
+	root := tagged(t, tagRootOfTrust, marshal(t, struct {
+		BootKey  []byte
+		Locked   bool
+		State    asn1.Enumerated
+		BootHash []byte
+	}{make([]byte, 32), a.locked, a.bootState, make([]byte, 32)}))
+
+	software := []asn1.RawValue{tagged(t, 701, marshal(t, 1700000000000))}
+	hardware := []asn1.RawValue{tagged(t, 2, marshal(t, 1)), tagged(t, tagOrigin, marshal(t, a.origin))}
+	switch {
+	case a.noRootOfTrust:
+	case a.softRootOfTrust:
+		software = append(software, root)
+	default:
+		hardware = append(hardware, root)
+	}
+	if !a.noApp {
+		software = append(software, tagged(t, tagAttestationApplicationID, marshal(t, appID)))
+	}
+
+	return pkix.Extension{Id: oidKeyDescription, Value: marshal(t, struct {
+		AttestationVersion int
+		AttestationLevel   asn1.Enumerated
+		KeyMintVersion     int
+		KeyLevel           asn1.Enumerated
+		Challenge          []byte
+		UniqueID           []byte
+		Software           []asn1.RawValue
+		Hardware           []asn1.RawValue
+	}{300, a.attestationLevel, 300, a.keyLevel, a.challenge, []byte{}, software, hardware})}
 }
 
 func attestationExtension(t *testing.T, attestationLevel, keyLevel asn1.Enumerated) pkix.Extension {
 	t.Helper()
-	der, err := asn1.Marshal(keyDescription{
-		AttestationVersion:       300,
-		AttestationSecurityLevel: attestationLevel,
-		KeyMintVersion:           300,
-		KeyMintSecurityLevel:     keyLevel,
-		AttestationChallenge:     []byte("challenge"),
-		UniqueID:                 []byte{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pkix.Extension{Id: keyDescriptionOID, Value: der}
+	a := goodAttestation()
+	a.attestationLevel, a.keyLevel = attestationLevel, keyLevel
+	return a.extension(t)
 }
 
 func certPEM(der []byte) string {
@@ -194,12 +279,15 @@ func TestAttestedAndroidRequest(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dev := newAndroidDevice(t)
 			leaf := newLeaf(t, &dev.key.PublicKey, inter, nil, attestationExtension(t, levels[0], levels[1]))
-			r := Verify(context.Background(), dev.request(t, leaf, inter.pem, root.pem), nil)
+			r := Verify(context.Background(), dev.request(t, leaf, inter.pem, root.pem), testOptions())
 			if !r.Valid {
 				t.Fatalf("rejected: %v", r.Error)
 			}
 			if !r.Attested {
 				t.Error("Attested = false, want true")
+			}
+			if !r.BootVerified {
+				t.Error("BootVerified = false, want true")
 			}
 			if r.IntegrityVerified {
 				t.Error("IntegrityVerified = true without a token")
@@ -221,7 +309,7 @@ func TestSelfSignedSingleCertificateRejected(t *testing.T) {
 	leaf := newLeaf(t, &dev.key.PublicKey, nil, dev.key,
 		attestationExtension(t, securityLevelTrustedEnvironment, securityLevelTrustedEnvironment))
 
-	wantError(t, Verify(context.Background(), dev.request(t, leaf), nil), "not signed by a trusted Google root")
+	wantError(t, Verify(context.Background(), dev.request(t, leaf), testOptions()), "not signed by a trusted Google root")
 }
 
 func TestChainToUntrustedRootRejected(t *testing.T) {
@@ -234,7 +322,7 @@ func TestChainToUntrustedRootRejected(t *testing.T) {
 	leaf := newLeaf(t, &dev.key.PublicKey, inter, nil,
 		attestationExtension(t, securityLevelTrustedEnvironment, securityLevelTrustedEnvironment))
 
-	wantError(t, Verify(context.Background(), dev.request(t, leaf, inter.pem, other.pem), nil), "not signed by a trusted Google root")
+	wantError(t, Verify(context.Background(), dev.request(t, leaf, inter.pem, other.pem), testOptions()), "not signed by a trusted Google root")
 }
 
 func TestBrokenChainRejected(t *testing.T) {
@@ -247,7 +335,7 @@ func TestBrokenChainRejected(t *testing.T) {
 	leaf := newLeaf(t, &dev.key.PublicKey, inter, nil,
 		attestationExtension(t, securityLevelTrustedEnvironment, securityLevelTrustedEnvironment))
 
-	wantError(t, Verify(context.Background(), dev.request(t, leaf, unrelated.pem, root.pem), nil), "certificate 0 not signed by certificate 1")
+	wantError(t, Verify(context.Background(), dev.request(t, leaf, unrelated.pem, root.pem), testOptions()), "certificate 0 not signed by certificate 1")
 }
 
 func TestSoftwareSecurityLevelRejected(t *testing.T) {
@@ -262,7 +350,7 @@ func TestSoftwareSecurityLevelRejected(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dev := newAndroidDevice(t)
 			leaf := newLeaf(t, &dev.key.PublicKey, inter, nil, attestationExtension(t, levels[0], levels[1]))
-			wantError(t, Verify(context.Background(), dev.request(t, leaf, inter.pem, root.pem), nil), "not hardware-backed")
+			wantError(t, Verify(context.Background(), dev.request(t, leaf, inter.pem, root.pem), testOptions()), "not hardware-backed")
 		})
 	}
 }
@@ -275,7 +363,7 @@ func TestMissingAttestationExtensionRejected(t *testing.T) {
 	dev := newAndroidDevice(t)
 	leaf := newLeaf(t, &dev.key.PublicKey, inter, nil)
 
-	wantError(t, Verify(context.Background(), dev.request(t, leaf, inter.pem, root.pem), nil), "attestation extension not found")
+	wantError(t, Verify(context.Background(), dev.request(t, leaf, inter.pem, root.pem), testOptions()), "attestation extension not found")
 }
 
 func TestMalformedAttestationExtensionRejected(t *testing.T) {
@@ -284,9 +372,9 @@ func TestMalformedAttestationExtensionRejected(t *testing.T) {
 	useRoots(t, root)
 
 	dev := newAndroidDevice(t)
-	leaf := newLeaf(t, &dev.key.PublicKey, inter, nil, pkix.Extension{Id: keyDescriptionOID, Value: []byte{0x04, 0x01, 0x00}})
+	leaf := newLeaf(t, &dev.key.PublicKey, inter, nil, pkix.Extension{Id: oidKeyDescription, Value: []byte{0x04, 0x01, 0x00}})
 
-	wantError(t, Verify(context.Background(), dev.request(t, leaf, inter.pem, root.pem), nil), "invalid attestation extension")
+	wantError(t, Verify(context.Background(), dev.request(t, leaf, inter.pem, root.pem), testOptions()), "invalid attestation extension")
 }
 
 func TestPublicKeyMustMatchAttestedKey(t *testing.T) {
@@ -308,7 +396,7 @@ func TestPublicKeyMustMatchAttestedKey(t *testing.T) {
 		PublicKey:        attackerCert,
 		AttestationChain: []string{chainLeaf, inter.pem, root.pem},
 	}
-	wantError(t, Verify(context.Background(), req, nil), "does not match provided public key")
+	wantError(t, Verify(context.Background(), req, testOptions()), "does not match provided public key")
 }
 
 func TestMissingChain(t *testing.T) {
@@ -317,7 +405,7 @@ func TestMissingChain(t *testing.T) {
 	req := Request{Payload: testPayload, Signature: dev.sign(t, testPayload), PublicKey: selfCert}
 
 	t.Run("rejected by default", func(t *testing.T) {
-		wantError(t, Verify(context.Background(), req, nil), "attestation chain missing")
+		wantError(t, Verify(context.Background(), req, testOptions()), "attestation chain missing")
 	})
 	t.Run("accepted with AllowUnattested", func(t *testing.T) {
 		r := Verify(context.Background(), req, &VerifyOptions{AllowUnattested: true})
@@ -347,7 +435,7 @@ func TestAllowUnattestedStillVerifiesAChain(t *testing.T) {
 	leaf := newLeaf(t, &dev.key.PublicKey, nil, dev.key,
 		attestationExtension(t, securityLevelTrustedEnvironment, securityLevelTrustedEnvironment))
 
-	r := Verify(context.Background(), dev.request(t, leaf), &VerifyOptions{AllowUnattested: true})
+	r := Verify(context.Background(), dev.request(t, leaf), func() *VerifyOptions { o := testOptions(); o.AllowUnattested = true; return o }())
 	wantError(t, r, "attestation verification failed")
 }
 
@@ -378,7 +466,7 @@ func iosRequest(t *testing.T) Request {
 func TestIOSRequest(t *testing.T) {
 	req := iosRequest(t)
 
-	wantError(t, Verify(context.Background(), req, nil), "attestation chain missing")
+	wantError(t, Verify(context.Background(), req, testOptions()), "attestation chain missing")
 
 	r := Verify(context.Background(), req, &VerifyOptions{AllowUnattested: true})
 	if !r.Valid {
@@ -432,7 +520,8 @@ func goodVerdict(now time.Time) *playintegrity.TokenPayloadExternal {
 
 func TestCheckIntegrityVerdict(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
-	strict := &VerifyOptions{PlayIntegrityExpectedNonce: "nonce-1", PlayIntegrityMaxAgeSeconds: 60}
+	plain := &VerifyOptions{PlayIntegrityPackageName: testPackage}
+	strict := &VerifyOptions{PlayIntegrityPackageName: testPackage, PlayIntegrityMaxAgeSeconds: 60}
 
 	tests := []struct {
 		name    string
@@ -441,23 +530,28 @@ func TestCheckIntegrityVerdict(t *testing.T) {
 		wantErr string
 	}{
 		{name: "good", opts: strict},
-		{name: "good without optional checks", opts: &VerifyOptions{}},
+		{name: "good without optional checks", opts: plain},
+		{
+			name:   "padded nonce",
+			mutate: func(v *playintegrity.TokenPayloadExternal) { v.RequestDetails.Nonce = "nonce-1=" },
+			opts:   plain,
+		},
 		{
 			name:    "different app",
 			mutate:  func(v *playintegrity.TokenPayloadExternal) { v.RequestDetails.RequestPackageName = "com.other.app" },
-			opts:    &VerifyOptions{},
+			opts:    plain,
 			wantErr: "different app",
 		},
 		{
 			name:    "no request details",
 			mutate:  func(v *playintegrity.TokenPayloadExternal) { v.RequestDetails = nil },
-			opts:    &VerifyOptions{},
+			opts:    plain,
 			wantErr: "missing request details",
 		},
 		{
 			name:    "no device verdict",
 			mutate:  func(v *playintegrity.TokenPayloadExternal) { v.DeviceIntegrity.DeviceRecognitionVerdict = nil },
-			opts:    &VerifyOptions{},
+			opts:    plain,
 			wantErr: "no device integrity verdict",
 		},
 		{
@@ -465,7 +559,7 @@ func TestCheckIntegrityVerdict(t *testing.T) {
 			mutate: func(v *playintegrity.TokenPayloadExternal) {
 				v.DeviceIntegrity.DeviceRecognitionVerdict = []string{"MEETS_BASIC_INTEGRITY"}
 			},
-			opts:    &VerifyOptions{},
+			opts:    plain,
 			wantErr: "device integrity check failed",
 		},
 		{
@@ -473,14 +567,14 @@ func TestCheckIntegrityVerdict(t *testing.T) {
 			mutate: func(v *playintegrity.TokenPayloadExternal) {
 				v.AppIntegrity.AppRecognitionVerdict = "UNRECOGNIZED_VERSION"
 			},
-			opts:    &VerifyOptions{},
+			opts:    plain,
 			wantErr: "app not recognized",
 		},
 		{
 			name:    "nonce mismatch",
 			mutate:  func(v *playintegrity.TokenPayloadExternal) { v.RequestDetails.Nonce = "nonce-2" },
-			opts:    strict,
-			wantErr: "nonce mismatch",
+			opts:    plain,
+			wantErr: "nonce does not match",
 		},
 		{
 			name: "too old",
@@ -506,7 +600,7 @@ func TestCheckIntegrityVerdict(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(v)
 			}
-			err := checkIntegrityVerdict(v, "com.example.app", tc.opts, now)
+			err := checkIntegrityVerdict(v, "nonce-1", tc.opts, now)
 			switch {
 			case tc.wantErr == "" && err != nil:
 				t.Fatalf("unexpected error: %v", err)
@@ -516,7 +610,7 @@ func TestCheckIntegrityVerdict(t *testing.T) {
 		})
 	}
 
-	if err := checkIntegrityVerdict(nil, "com.example.app", &VerifyOptions{}, now); err == nil {
+	if err := checkIntegrityVerdict(nil, "nonce-1", plain, now); err == nil {
 		t.Error("nil verdict accepted")
 	}
 }
